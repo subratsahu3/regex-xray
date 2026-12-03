@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Regex X-Ray — Step-Through Backtracking &amp; ReDoS Profiler</title>
+  <style>
+    :root {
+      --bg: #070b14; --panel: #101829; --panel-2: #162138; --border: #253452;
+      --text: #e6edf7; --muted: #8ea2c2; --accent: #a855f7; --cyan: #38bdf8;
+      --green: #2ec4b6; --amber: #ffd166; --red: #ff4d6d;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: radial-gradient(circle at top right, #23153c, var(--bg) 55%); color: var(--text); min-height: 100vh; }
+    .wrap { max-width: 1320px; margin: 0 auto; padding: 20px 24px 48px; }
+    nav { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); padding-bottom: 14px; margin-bottom: 20px; flex-wrap: wrap; gap: 10px; }
+    .brand { font-weight: 800; font-size: 1.15rem; display: flex; align-items: center; gap: 10px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
+    .nav-links { display: flex; gap: 10px; flex-wrap: wrap; }
+    .nav-link, .btn-ghost { color: var(--text); text-decoration: none; font-size: 0.84rem; font-weight: 600; padding: 7px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel); cursor: pointer; }
+    .nav-link:hover, .btn-ghost:hover { border-color: var(--cyan); color: var(--cyan); }
+    .btn { background: linear-gradient(135deg, #a855f7, #38bdf8); color: #050811; font-weight: 700; border: none; border-radius: 8px; padding: 8px 14px; font-size: 0.85rem; cursor: pointer; }
+    h1 { margin: 0 0 6px; font-size: 1.85rem; }
+    .sub { color: var(--muted); font-size: 0.92rem; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px; box-shadow: 0 10px 28px rgba(0,0,0,0.28); margin-top: 16px; }
+    .grid-2 { display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; }
+    @media (max-width: 960px) { .grid-2 { grid-template-columns: 1fr; } }
+    input[type="text"] { width: 100%; background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px; font-family: ui-monospace, Consolas, monospace; font-size: 0.9rem; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+    .tape { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 12px; padding: 10px; background: #090e18; border-radius: 8px; border: 1px solid var(--border); }
+    .cell { min-width: 26px; padding: 5px 6px; text-align: center; border-radius: 6px; font-family: ui-monospace, monospace; background: var(--panel-2); border: 1px solid var(--border); }
+    .cell.active { border-color: var(--cyan); background: rgba(56,189,248,0.22); font-weight: 800; }
+    .cell.backtrack { border-color: var(--red); background: rgba(255,77,109,0.22); }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; margin-top: 16px; }
+    .kpi-lbl { font-size: 0.74rem; text-transform: uppercase; color: var(--muted); }
+    .kpi-val { font-size: 1.65rem; font-weight: 800; margin-top: 4px; }
+    .scroll { max-height: 300px; overflow-y: auto; margin-top: 10px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.83rem; }
+    th, td { text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-size: 0.74rem; text-transform: uppercase; }
+    .act-MATCH { color: var(--green); font-weight: 700; }
+    .act-BACKTRACK { color: var(--red); font-weight: 700; }
+    .act-TRY { color: var(--amber); font-weight: 700; }
+    .act-ACCEPT { color: var(--cyan); font-weight: 700; }
+    canvas { width: 100%; height: 220px; background: #080d17; border-radius: 8px; border: 1px solid var(--border); display: block; margin-top: 10px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <nav>
+      <div class="brand"><span class="dot"></span><span>REGEX X-RAY</span></div>
+      <div class="nav-links">
+        <button class="btn-ghost" type="button" onclick="loadPreset('(a+)+b','aaaaaaaaaaaa!')">Preset: Exponential ReDoS</button>
+        <button class="btn-ghost" type="button" onclick="loadPreset('^(a|ab)+c$','aabc')">Preset: Ambiguous Alternation</button>
+        <button class="btn-ghost" type="button" onclick="loadPreset('^[a-z]+@[a-z]+\\.[a-z]{2,}$','dev@subrat.io')">Preset: Safe Linear Email</button>
+        <a class="nav-link" href="https://github.com/subratsahu3/regex-xray" target="_blank" rel="noopener">GitHub Repo</a>
+        <a class="nav-link" href="https://subratsahu3.github.io/" target="_blank" rel="noopener">Author Portal</a>
+      </div>
+    </nav>
+
+    <h1>Step-Through Backtracking &amp; ReDoS Profiler</h1>
+    <div class="sub">Inspect exact NFA backtracking steps character-by-character and profile exponential ReDoS scaling safely inside a bounded VM.</div>
+
+    <div class="card">
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+        <div>
+          <div class="kpi-lbl" style="margin-bottom:5px;">Regex Pattern</div>
+          <input id="pat-in" type="text" value="(a+)+b" />
+        </div>
+        <div>
+          <div class="kpi-lbl" style="margin-bottom:5px;">Test String</div>
+          <input id="txt-in" type="text" value="aaaaaaaaaaaa!" />
+        </div>
+      </div>
+      <div class="row">
+        <button class="btn" id="btn-run" type="button">Trace &amp; Profile</button>
+        <button class="btn-ghost" id="btn-prev" type="button">&larr; Step Back</button>
+        <button class="btn-ghost" id="btn-next" type="button">Step Forward &rarr;</button>
+        <button class="btn-ghost" id="btn-play" type="button">Auto-Play</button>
+        <span class="sub" id="step-lbl"></span>
+      </div>
+      <div class="tape" id="tape"></div>
+    </div>
+
+    <div class="kpis" id="kpi-row"></div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="kpi-lbl">Execution Trace Log</div>
+        <div class="scroll">
+          <table>
+            <thead><tr><th>Step</th><th>Pos</th><th>Action</th><th>Node</th></tr></thead>
+            <tbody id="trace-body"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="kpi-lbl">ReDoS Scaling Curve (Steps vs Input Length N)</div>
+        <div id="redos-summary" class="sub" style="margin-top:6px;"></div>
+        <canvas id="redos-chart"></canvas>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function parseRegex(p) {
+      let i = 0;
+      function parseAlt() {
+        const branches = [parseSeq()];
+        while (i < p.length && p[i] === '|') { i++; branches.push(parseSeq()); }
+        return branches.length === 1 ? branches[0] : { type: 'alt', branches };
+      }
+      function parseSeq() {
+        const items = [];
+        while (i < p.length && p[i] !== '|' && p[i] !== ')') {
+          let atom = parseAtom();
+          atom = parseQuant(atom);
+          items.push(atom);
+        }
+        return { type: 'seq', items };
+      }
+      function parseAtom() {
+        const ch = p[i];
+        if (ch === '(') {
+          i++;
+          if (p.slice(i, i + 2) === '?:') i += 2;
+          const inner = parseAlt();
+          if (p[i] !== ')') throw new Error("Unclosed '('");
+          i++;
+          return { type: 'group', child: inner };
+        }
+        if (ch === '[') {
+          i++;
+          let neg = false;
+          if (p[i] === '^') { neg = true; i++; }
+          const singles = new Set(), ranges = [], presets = new Set();
+          while (i < p.length && p[i] !== ']') {
+            const c = p[i++];
+            if (c === '\\' && i < p.length) {
+              const e = p[i++];
+              if ('dws'.includes(e)) presets.add(e); else singles.add(e);
+              continue;
+            }
+            if (i + 1 < p.length && p[i] === '-' && p[i + 1] !== ']') {
+              const end = p[i + 1]; i += 2; ranges.push([c, end]);
+            } else singles.add(c);
+          }
+          if (p[i] !== ']') throw new Error("Unclosed '['");
+          i++;
+          return { type: 'class', neg, singles, ranges, presets };
+        }
+        if (ch === '.') { i++; return { type: 'any' }; }
+        if (ch === '^' || ch === '$') { i++; return { type: 'anchor', kind: ch }; }
+        if (ch === '\\') {
+          i++;
+          if (i >= p.length) throw new Error('Trailing backslash');
+          const e = p[i++];
+          if ('dws'.includes(e)) return { type: 'class', neg: false, singles: new Set(), ranges: [], presets: new Set([e]) };
+          return { type: 'lit', ch: e };
+        }
+        if ('*+?{'.includes(ch)) throw new Error(`Nothing to repeat before '${ch}'`);
+        i++;
+        return { type: 'lit', ch };
+      }
+      function parseQuant(atom) {
+        if (i >= p.length) return atom;
+        const q = p[i];
+        if (q === '*') { i++; return { type: 'rep', child: atom, min: 0, max: null, label: '*' }; }
+        if (q === '+') { i++; return { type: 'rep', child: atom, min: 1, max: null, label: '+' }; }
+        if (q === '?') { i++; return { type: 'rep', child: atom, min: 0, max: 1, label: '?' }; }
+        if (q === '{') {
+          const close = p.indexOf('}', i + 1);
+          if (close === -1) throw new Error("Unclosed '{'");
+          const body = p.slice(i + 1, close).split(',');
+          const min = Number(body[0]);
+          const max = body.length === 1 ? min : (body[1].trim() === '' ? null : Number(body[1]));
+          if (Number.isNaN(min) || (max !== null && Number.isNaN(max))) throw new Error('Bad {m,n}');
+          i = close + 1;
+          return { type: 'rep', child: atom, min, max, label: `{${body.join(',')}}` };
+        }
+        return atom;
+      }
+      const root = parseAlt();
+      if (i !== p.length) throw new Error(`Unexpected '${p[i]}' at ${i}`);
+      return root;
+    }
+
+    function matchClass(node, c) {
+      let hit = node.singles.has(c) || node.ranges.some(([lo, hi]) => c >= lo && c <= hi);
+      if (!hit) {
+        if (node.presets.has('d') && /\d/.test(c)) hit = true;
+        if (node.presets.has('w') && /\w/.test(c)) hit = true;
+        if (node.presets.has('s') && /\s/.test(c)) hit = true;
+      }
+      return node.neg ? !hit : hit;
+    }
+
+    function runTrace(pattern, text, maxSteps = 3500) {
+      const ast = parseRegex(pattern);
+      const trace = [];
+      let steps = 0, backtracks = 0, aborted = false;
+
+      function log(pos, action, label) {
+        steps++;
+        if (trace.length < 900) trace.push({ step: steps, pos, action, label });
+        if (steps > maxSteps) throw new Error('BUDGET');
+      }
+
+      function exec(node, pos, cont) {
+        if (node.type === 'lit') {
+          if (pos < text.length && text[pos] === node.ch) { log(pos, 'MATCH', `'${node.ch}'`); return cont(pos + 1); }
+          log(pos, 'FAIL', `'${node.ch}'`); return null;
+        }
+        if (node.type === 'any') {
+          if (pos < text.length && text[pos] !== '\n') { log(pos, 'MATCH', '.'); return cont(pos + 1); }
+          log(pos, 'FAIL', '.'); return null;
+        }
+        if (node.type === 'anchor') {
+          const ok = node.kind === '^' ? pos === 0 : pos === text.length;
+          log(pos, ok ? 'MATCH' : 'FAIL', node.kind);
+          return ok ? cont(pos) : null;
+        }
+        if (node.type === 'class') {
+          if (pos < text.length && matchClass(node, text[pos])) { log(pos, 'MATCH', '[...]'); return cont(pos + 1); }
+          log(pos, 'FAIL', '[...]'); return null;
+        }
+        if (node.type === 'group') return exec(node.child, pos, cont);
+        if (node.type === 'seq') {
+          const runSeq = (idx, p) => idx === node.items.length ? cont(p) : exec(node.items[idx], p, np => runSeq(idx + 1, np));
+          return runSeq(0, pos);
+        }
+        if (node.type === 'alt') {
+          for (let b = 0; b < node.branches.length; b++) {
+            log(pos, 'TRY', `branch#${b + 1}`);
+            const r = exec(node.branches[b], pos, cont);
+            if (r !== null) return r;
+            backtracks++;
+            log(pos, 'BACKTRACK', `branch#${b + 1}`);
+          }
+          return null;
+        }
+        if (node.type === 'rep') {
+          const runRep = (cnt, p) => {
+            if (node.max === null || cnt < node.max) {
+              log(p, 'TRY', `rep${node.label}#${cnt + 1}`);
+              const r = exec(node.child, p, np => np > p ? runRep(cnt + 1, np) : (cnt + 1 >= node.min ? cont(np) : null));
+              if (r !== null) return r;
+              if (cnt >= node.min) { backtracks++; log(p, 'BACKTRACK', `exit ${node.label}@${cnt}`); }
+            }
+            return cnt >= node.min ? cont(p) : null;
+          };
+          return runRep(0, pos);
+        }
+        return cont(pos);
+      }
+
+      let span = null;
+      try {
+        for (let s = 0; s <= text.length; s++) {
+          const end = exec(ast, s, p => p);
+          if (end !== null) { log(end, 'ACCEPT', 'DONE'); span = [s, end]; break; }
+          if (s < text.length) backtracks++;
+        }
+      } catch (e) {
+        if (e.message === 'BUDGET') aborted = true;
+        else throw e;
+      }
+      return { matched: span !== null, span, steps, backtracks, aborted, trace };
+    }
+
+    function profileReDoS(pattern) {
+      const pts = [];
+      for (const n of [4, 8, 12, 15, 18]) {
+        const res = runTrace(pattern, 'a'.repeat(n) + '!', 4000);
+        pts.push({ n, steps: res.steps, aborted: res.aborted });
+      }
+      const maxS = Math.max(...pts.map(p => p.steps));
+      const anyAb = pts.some(p => p.aborted);
+      const tailGrowth = pts.length >= 2 ? pts[pts.length - 1].steps / Math.max(1, pts[pts.length - 2].steps) : 1;
+      let cls = 'LINEAR / SAFE';
+      if (anyAb || (tailGrowth >= 2.5 && maxS > 300)) cls = 'EXPONENTIAL (ReDoS Vulnerable)';
+      else if (pts[pts.length - 1].steps > pts[0].steps * 4 && maxS > 120) cls = 'QUADRATIC / POLYNOMIAL';
+      return { pts, cls };
+    }
+
+    let currentTrace = null, cursor = 0, playTimer = null;
+
+    function renderStep() {
+      if (!currentTrace) return;
+      const text = document.getElementById('txt-in').value;
+      const item = currentTrace.trace[cursor] || { pos: 0, action: 'DONE', label: '' };
+      document.getElementById('step-lbl').textContent = currentTrace.trace.length
+        ? `Step ${cursor + 1} / ${currentTrace.trace.length} · ${item.action} ${item.label} @ pos ${item.pos}`
+        : '0 steps';
+
+      document.getElementById('tape').innerHTML = Array.from(text).map((ch, idx) => {
+        const cls = idx === item.pos ? (item.action === 'BACKTRACK' ? 'cell active backtrack' : 'cell active') : 'cell';
+        return `<div class="${cls}">${ch === ' ' ? '␣' : ch}</div>`;
+      }).join('') + `<div class="${item.pos === text.length ? 'cell active' : 'cell'}" style="opacity:0.5">EOF</div>`;
+
+      const rows = currentTrace.trace.slice(Math.max(0, cursor - 6), cursor + 24);
+      document.getElementById('trace-body').innerHTML = rows.map(s => `
+        <tr style="${s.step === item.step ? 'background:rgba(56,189,248,0.12);' : ''}">
+          <td>#${s.step}</td><td>${s.pos}</td><td class="act-${s.action}">${s.action}</td><td>${s.label}</td>
+        </tr>
+      `).join('');
+    }
+
+    function drawChart(pts) {
+      const c = document.getElementById('redos-chart');
+      const ctx = c.getContext('2d');
+      const W = c.clientWidth || 460, H = 220;
+      c.width = W; c.height = H;
+      ctx.clearRect(0, 0, W, H);
+      const maxY = Math.max(10, ...pts.map(p => p.steps));
+      const pad = 32;
+      ctx.strokeStyle = '#253452';
+      ctx.beginPath(); ctx.moveTo(pad, 12); ctx.lineTo(pad, H - pad); ctx.lineTo(W - 14, H - pad); ctx.stroke();
+
+      ctx.strokeStyle = '#ff4d6d'; ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      pts.forEach((p, idx) => {
+        const x = pad + (idx / Math.max(1, pts.length - 1)) * (W - pad - 24);
+        const y = (H - pad) - (p.steps / maxY) * (H - pad - 20);
+        if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+
+      pts.forEach((p, idx) => {
+        const x = pad + (idx / Math.max(1, pts.length - 1)) * (W - pad - 24);
+        const y = (H - pad) - (p.steps / maxY) * (H - pad - 20);
+        ctx.fillStyle = p.aborted ? '#ff4d6d' : '#38bdf8';
+        ctx.beginPath(); ctx.arc(x, y, 4.5, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#8ea2c2'; ctx.font = '11px monospace';
+        ctx.fillText(`N=${p.n}`, x - 12, H - 12);
+        ctx.fillText(String(p.steps), x - 10, Math.max(14, y - 8));
+      });
+    }
+
+    function runAll() {
+      if (playTimer) { clearInterval(playTimer); playTimer = null; }
+      const pat = document.getElementById('pat-in').value;
+      const txt = document.getElementById('txt-in').value;
+      try {
+        currentTrace = runTrace(pat, txt, 3500);
+        const redos = profileReDoS(pat);
+        cursor = 0;
+
+        document.getElementById('kpi-row').innerHTML = [
+          ['Result', currentTrace.matched ? 'MATCHED' : (currentTrace.aborted ? 'ABORTED (ReDoS)' : 'NO MATCH'), currentTrace.matched ? 'var(--green)' : 'var(--red)'],
+          ['Total Steps', currentTrace.steps, currentTrace.steps > 500 ? 'var(--red)' : 'var(--cyan)'],
+          ['Backtracks', currentTrace.backtracks, currentTrace.backtracks > 50 ? 'var(--amber)' : 'var(--green)'],
+          ['Complexity', redos.cls.split(' ')[0], redos.cls.includes('EXPONENTIAL') ? 'var(--red)' : 'var(--green)']
+        ].map(([l, v, c]) => `<div class="card" style="margin-top:0;"><div class="kpi-lbl">${l}</div><div class="kpi-val" style="color:${c}">${v}</div></div>`).join('');
+
+        document.getElementById('redos-summary').textContent = `Classification: ${redos.cls}`;
+        drawChart(redos.pts);
+        renderStep();
+      } catch (err) {
+        document.getElementById('step-lbl').textContent = `Syntax error: ${err.message}`;
+      }
+    }
+
+    function loadPreset(p, t) {
+      document.getElementById('pat-in').value = p;
+      document.getElementById('txt-in').value = t;
+      runAll();
+    }
+
+    document.getElementById('btn-run').addEventListener('click', runAll);
+    document.getElementById('btn-next').addEventListener('click', () => {
+      if (currentTrace && cursor < currentTrace.trace.length - 1) { cursor++; renderStep(); }
+    });
+    document.getElementById('btn-prev').addEventListener('click', () => {
+      if (currentTrace && cursor > 0) { cursor--; renderStep(); }
+    });
+    document.getElementById('btn-play').addEventListener('click', () => {
+      if (playTimer) { clearInterval(playTimer); playTimer = null; return; }
+      playTimer = setInterval(() => {
+        if (!currentTrace || cursor >= currentTrace.trace.length - 1) { clearInterval(playTimer); playTimer = null; return; }
+        cursor++; renderStep();
+      }, 90);
+    });
+
+    runAll();
+  </script>
+</body>
+</html>
